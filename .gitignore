@@ -1,0 +1,4 @@
+# Los reportes llevan nombre del equipo, IP y procesos
+reportes/
+*.html
+__pycache__/
