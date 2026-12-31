@@ -9,7 +9,7 @@ Uso:
   python3 rendimiento.py --servir 8090      # tablero en vivo, solo en este equipo
   python3 rendimiento.py --servir 8090 --red  # visible para toda la red, sin contraseña
 """
-import argparse, glob, html, json, os, platform, socket, subprocess, threading, time
+import argparse, glob, html, json, os, platform, re, socket, subprocess, threading, time
 from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,7 +49,7 @@ def discos():
     for l in leer('/proc/diskstats').splitlines():
         p = l.split()
         n = p[2]
-        if n.startswith(('loop', 'ram', 'zram', 'dm-')) or (n[-1].isdigit() and ('nvme' not in n or 'p' in n[4:])):
+        if n.startswith(('loop', 'ram', 'zram', 'dm-')) or (n[-1].isdigit() and not re.fullmatch(r'nvme\d+n\d+|mmcblk\d+', n)):
             continue
         out[n] = (int(p[5]) * 512, int(p[9]) * 512, int(p[12]))  # bytes leídos, escritos, ms ocupado
     return out
@@ -127,7 +127,7 @@ class Muestreador:
     def __init__(self, maximo=600):
         self.serie = deque(maxlen=maximo)
         self.prev = None
-        self.proc_acum = {}
+        self.proc_ram = {}
         self.lock = threading.Lock()
 
     def tomar(self):
@@ -150,16 +150,14 @@ class Muestreador:
             tx = sum(n[k][1] - n0[k][1] for k in n if k in n0) / dt
             hz = os.sysconf('SC_CLK_TCK')
             with self.lock:
+                proc_cpu, self.proc_ram = {}, {}
                 for pid, (nom, ticks, rss) in p.items():
-                    if pid in p0:
-                        a = self.proc_acum.setdefault(nom, [0.0, 0, 0])
-                        a[0] += (ticks - p0[pid][1]) / hz
-                for nom in self.proc_acum: self.proc_acum[nom][1] = 0
-                for pid, (nom, ticks, rss) in p.items():
-                    self.proc_acum.setdefault(nom, [0.0, 0, 0])[1] += rss
+                    if pid in p0 and ticks > p0[pid][1]:
+                        proc_cpu[nom] = proc_cpu.get(nom, 0) + (ticks - p0[pid][1]) / hz
+                    self.proc_ram[nom] = self.proc_ram.get(nom, 0) + rss
                 temps = temperaturas()
                 self.serie.append({
-                    't': ahora, 'cpu': pct('cpu'), 'nucleos': nucleos,
+                    't': ahora, 'dt': dt, 'proc_cpu': proc_cpu, 'cpu': pct('cpu'), 'nucleos': nucleos,
                     'ram': 100 * usada / m['MemTotal'], 'ram_b': usada,
                     'swap': 100 * swap / m['SwapTotal'] if m['SwapTotal'] else 0, 'swap_b': swap,
                     'disco_l': disco_l, 'disco_e': disco_e, 'disco_ocup': min(ocup, 100),
@@ -209,7 +207,7 @@ def recomendaciones(res):
         r.append(('ok', 'No se detectaron problemas durante la medición.'))
     return r
 
-def resumir(serie, acum, info):
+def resumir(serie, proc_ram, info):
     s = list(serie)
     prom = lambda k: sum(x[k] for x in s) / len(s)
     mx = lambda k: max(x[k] for x in s)
@@ -228,8 +226,11 @@ def resumir(serie, acum, info):
             discos_uso.append((mnt, dev, tot, tot - libre, 100 * (1 - libre / tot) if tot else 0))
         except OSError: pass
     dur = s[-1]['t'] - s[0]['t'] if len(s) > 1 else 1
-    top_cpu = sorted(((n, v[0] / dur * 100) for n, v in acum.items()), key=lambda x: -x[1])[:10]
-    top_ram = sorted(((n, v[1]) for n, v in acum.items()), key=lambda x: -x[1])[:10]
+    medido, acum = sum(x['dt'] for x in s), {}  # lo mismo que cubre la ventana: en vivo es solo lo último
+    for x in s:
+        for n, v in x['proc_cpu'].items(): acum[n] = acum.get(n, 0) + v
+    top_cpu = sorted(((n, v / medido * 100) for n, v in acum.items()), key=lambda x: -x[1])[:10]
+    top_ram = sorted(proc_ram.items(), key=lambda x: -x[1])[:10]
     res = {
         'info': info, 'n': len(s), 'dur': dur, 'desde': s[0]['t'], 'hasta': s[-1]['t'],
         'cpu_prom': prom('cpu'), 'cpu_max': mx('cpu'), 'ram_prom': prom('ram'), 'ram_max': mx('ram'),
@@ -366,7 +367,7 @@ def main():
                     if len(m.serie) < 2:
                         cuerpo = '<meta http-equiv="refresh" content="2"><p>Midiendo…</p>'
                     else:
-                        cuerpo = html_reporte(resumir(list(m.serie)[-300:], {k: v[:] for k, v in m.proc_acum.items()}, info), cache['docker'], True)
+                        cuerpo = html_reporte(resumir(list(m.serie)[-300:], m.proc_ram, info), cache['docker'], True)
                 b = cuerpo.encode()
                 self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
                 self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
@@ -380,7 +381,7 @@ def main():
     for k in range(a.segundos + 1):
         m.tomar()
         if k < a.segundos: time.sleep(1)
-    res = resumir(m.serie, m.proc_acum, info)
+    res = resumir(m.serie, m.proc_ram, info)
     salida = a.salida or f"rendimiento-{datetime.now():%Y%m%d-%H%M}.html"
     with open(salida, 'w', encoding='utf-8') as f:
         f.write(html_reporte(res, docker_stats()))
